@@ -20,6 +20,7 @@ final class WindowMRUTracker {
     private(set) var globalOrder: [CGWindowID] = []
     private var widToPid: [CGWindowID: pid_t] = [:]
     private var windowEpochs: [CGWindowID: UInt64] = [:]
+    private var overflowedPerAppPids: Set<pid_t> = []
     private var nextEpoch: UInt64 = 0
     private let globalCap = 200
     private var termObserver: NSObjectProtocol?
@@ -72,6 +73,10 @@ final class WindowMRUTracker {
         guard wid != 0 else { return }
         if epoch > nextEpoch { nextEpoch = epoch }
         if let prior = windowEpochs[wid], prior >= epoch { return }
+        if order[pid]?.first == wid, globalOrder.first == wid, widToPid[wid] == pid {
+            windowEpochs[wid] = epoch
+            return
+        }
 
         if let oldPid = widToPid[wid], oldPid != pid {
             order[oldPid]?.removeAll { $0 == wid }
@@ -84,7 +89,10 @@ final class WindowMRUTracker {
         list.removeAll { $0 == wid }
         let perAppIdx = list.firstIndex { (windowEpochs[$0] ?? 0) <= epoch } ?? list.endIndex
         list.insert(wid, at: perAppIdx)
-        if list.count > perAppCap { list.removeLast(list.count - perAppCap) }
+        if list.count > perAppCap {
+            list.removeLast(list.count - perAppCap)
+            overflowedPerAppPids.insert(pid)
+        }
         order[pid] = list
 
         globalOrder.removeAll { $0 == wid }
@@ -115,6 +123,8 @@ final class WindowMRUTracker {
             if list.count < perAppCap {
                 list.append(wid)
                 order[pid] = list
+            } else {
+                overflowedPerAppPids.insert(pid)
             }
         }
     }
@@ -132,9 +142,12 @@ final class WindowMRUTracker {
 
     /// Purge all windows belonging to a terminated application.
     func removeApp(pid: pid_t) {
+        let hadOverflow = overflowedPerAppPids.remove(pid) != nil
         var deadSet = Set(order.removeValue(forKey: pid) ?? [])
-        for (wid, owner) in widToPid where owner == pid {
-            deadSet.insert(wid)
+        if hadOverflow || deadSet.isEmpty, !widToPid.isEmpty {
+            for (wid, owner) in widToPid where owner == pid {
+                deadSet.insert(wid)
+            }
         }
         guard !deadSet.isEmpty else { return }
         globalOrder.removeAll { deadSet.contains($0) }
@@ -147,16 +160,23 @@ final class WindowMRUTracker {
     /// Prune closed windows for `pid` against the unfiltered live window IDs from
     /// `AppCatalogCache`, preserving live windows on other Spaces or minimized.
     func reconcileWindows(forPid pid: pid_t, liveWindowIDs: Set<CGWindowID>) {
-        var deadSet = Set<CGWindowID>()
+        var deadSet: Set<CGWindowID>?
         if let list = order[pid] {
             for wid in list where !liveWindowIDs.contains(wid) {
-                deadSet.insert(wid)
+                deadSet = deadSet ?? []
+                deadSet?.insert(wid)
             }
         }
-        for (wid, owner) in widToPid where owner == pid && !liveWindowIDs.contains(wid) {
-            deadSet.insert(wid)
+        if overflowedPerAppPids.contains(pid) {
+            for (wid, owner) in widToPid where owner == pid && !liveWindowIDs.contains(wid) {
+                deadSet = deadSet ?? []
+                deadSet?.insert(wid)
+            }
+            if liveWindowIDs.count < perAppCap {
+                overflowedPerAppPids.remove(pid)
+            }
         }
-        guard !deadSet.isEmpty else { return }
+        guard let deadSet, !deadSet.isEmpty else { return }
         if var list = order[pid] {
             list.removeAll { deadSet.contains($0) }
             if list.isEmpty { order.removeValue(forKey: pid) } else { order[pid] = list }

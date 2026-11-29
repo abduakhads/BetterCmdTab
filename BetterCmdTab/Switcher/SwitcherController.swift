@@ -3385,6 +3385,7 @@ final class SwitcherController: SwitcherViewDelegate {
     private func prefetchOpenFocusedWindow() {
         prefetchedFocusedWindow = nil
         prefetchedFocusedWindowTitle = ""
+        prefetchedFocusedWindowID = 0
         prefetchedTarget = nil
         let selfPid = getpid()
         guard let front = NSWorkspace.shared.frontmostApplication,
@@ -3486,8 +3487,10 @@ final class SwitcherController: SwitcherViewDelegate {
         // above, before `panel.present()` makes our key panel frontmost.
         openFocusedWindow = prefetchedFocusedWindow
         openFocusedWindowTitle = prefetchedFocusedWindowTitle
+        let consumedPrefetchedWid = prefetchedFocusedWindowID
         prefetchedFocusedWindow = nil
         prefetchedFocusedWindowTitle = ""
+        prefetchedFocusedWindowID = 0
         // The user's app, us excluded — `previousFrontmostApp` above already
         // applied that filter. Our own panel/settings windows say nothing about
         // which display the user was working on.
@@ -3574,8 +3577,13 @@ final class SwitcherController: SwitcherViewDelegate {
         let rawCachedRows = Log.reveal.withIntervalSignpost("catalog.rows") {
             cache.rows(orderedBy: mru.order, filter: activeFilterConfig)
         }
+        let revealPending = activePendingCommit
         if effective.sortOrder == .mru || effective.sortOrder == .mruWindows {
-            syncFrontWindowMRUIfNeeded(using: rawCachedRows)
+            syncFrontWindowMRUIfNeeded(
+                using: rawCachedRows,
+                knownFrontWid: consumedPrefetchedWid,
+                pending: revealPending
+            )
         }
         var sortedRows = applyPerAppWindowMRU(applyWindowMRUSort(rawCachedRows))
         let hadCachedRows = !sortedRows.isEmpty
@@ -3602,7 +3610,13 @@ final class SwitcherController: SwitcherViewDelegate {
             } else if switchSessionKind == .appSwitching,
                       !applicationsCollapseActive,
                       effective.sortOrder == .mru,
-                      let targetWid = primedGlobalWindowTargetRow(logLabel: "revealTab")?.target.cgWindowID,
+                      let targetWid = selectGlobalWindowTarget(
+                        from: rawCachedRows.filter { $0.window != nil && $0.cgWindowID != 0 },
+                        knownActiveWid: consumedPrefetchedWid,
+                        pending: revealPending,
+                        syncFrontWindow: false,
+                        logLabel: "revealTab"
+                      )?.target.cgWindowID,
                       let match = PrimedSelection.globalWindowRevealIndex(
                         candidateWindowIDs: rows.map(\.cgWindowID),
                         targetWindowID: targetWid,
@@ -3899,6 +3913,12 @@ final class SwitcherController: SwitcherViewDelegate {
     private func sortByStatusPriority(_ rows: [SwitcherRow]) -> [SwitcherRow] {
         let sinkHiddenApps = Preferences.shared.sinkHiddenApps
         let sinkMinimized = Preferences.shared.sinkMinimizedWindows
+        guard sinkHiddenApps || sinkMinimized,
+              rows.contains(where: {
+                  AppCatalogCache.statusPriority(
+                    $0, sinkHiddenApps: sinkHiddenApps, sinkMinimizedWindows: sinkMinimized
+                  ) != 0
+              }) else { return rows }
         return rows.enumerated()
             .sorted { lhs, rhs in
                 let lp = AppCatalogCache.statusPriority(lhs.element, sinkHiddenApps: sinkHiddenApps, sinkMinimizedWindows: sinkMinimized)
@@ -4724,9 +4744,16 @@ final class SwitcherController: SwitcherViewDelegate {
 
     /// Reconcile the frontmost app's live WindowServer front window into
     /// `windowMRU` before ranking or computing a target index so fast within-app
-    /// switches never read stale AX order.
-    private func syncFrontWindowMRUIfNeeded(using windowRows: [SwitcherRow]) {
-        guard activePendingCommit == nil,
+    /// switches never read stale AX order. Skips WindowServer IPC when an
+    /// off-main AX focus resolve already succeeded (`knownFrontWid != 0`) or a
+    /// rapid commit transition is still settling.
+    private func syncFrontWindowMRUIfNeeded(
+        using windowRows: [SwitcherRow],
+        knownFrontWid: CGWindowID,
+        pending: PendingCommitTarget?
+    ) {
+        guard pending == nil,
+              knownFrontWid == 0,
               let frontPid = NSWorkspace.shared.frontmostApplication?.pid,
               frontPid != getpid() else { return }
         let validWids = Set(windowRows.lazy.filter { $0.pid == frontPid && $0.cgWindowID != 0 }.map(\.cgWindowID))
@@ -4737,23 +4764,41 @@ final class SwitcherController: SwitcherViewDelegate {
         }
     }
 
-    /// The individual window a quick ⌘Tab tap-release (or held ⌘Tab initial
-    /// panel selection) should activate: globally ordered across all applications
-    /// by window MRU (`WindowMRUTracker.globalOrder`), never collapsed to apps or
-    /// distorted by pinned apps, with closed or unavailable windows pruned on the fly.
-    private func primedGlobalWindowTargetRow(logLabel: String = "quickTab") -> (target: SwitcherRow, previousActiveWid: CGWindowID?)? {
+    /// The individual window a quick ⌘Tab tap-release should activate: globally
+    /// ordered across all applications by window MRU (`WindowMRUTracker.globalOrder`),
+    /// never collapsed to apps or distorted by pinned apps, with closed or
+    /// unavailable windows pruned on the fly.
+    private func primedGlobalWindowTargetRow() -> (target: SwitcherRow, previousActiveWid: CGWindowID?)? {
         let quickFilter = (activeFilterConfig ?? CatalogFilter.config()).forGlobalWindowQuickSwitch
-        let rawRows = cache.rows(orderedBy: mru.order, filter: quickFilter)
-        let windowRows = rawRows.filter { $0.window != nil && $0.cgWindowID != 0 }
-        syncFrontWindowMRUIfNeeded(using: windowRows)
+        let windowRows = cache.rows(orderedBy: mru.order, filter: quickFilter).filter { $0.window != nil && $0.cgWindowID != 0 }
+        return selectGlobalWindowTarget(
+            from: windowRows,
+            knownActiveWid: prefetchedFocusedWindowID,
+            pending: activePendingCommit,
+            syncFrontWindow: true,
+            logLabel: "quickTab"
+        )
+    }
+
+    private func selectGlobalWindowTarget(
+        from windowRows: [SwitcherRow],
+        knownActiveWid: CGWindowID,
+        pending: PendingCommitTarget?,
+        syncFrontWindow: Bool,
+        logLabel: String
+    ) -> (target: SwitcherRow, previousActiveWid: CGWindowID?)? {
+        guard !windowRows.isEmpty else { return nil }
+        if syncFrontWindow {
+            syncFrontWindowMRUIfNeeded(using: windowRows, knownFrontWid: knownActiveWid, pending: pending)
+        }
         let candidates = Log.reveal.withIntervalSignpost("primed.globalWindowMRU") {
             sortByStatusPriority(windowMRU.sortRowsGlobally(windowRows))
         }
         guard !candidates.isEmpty else { return nil }
-        let frontPid = activePendingCommit?.pid ?? mru.order.first ?? NSWorkspace.shared.frontmostApplication?.pid
+        let frontPid = pending?.pid ?? mru.order.first ?? NSWorkspace.shared.frontmostApplication?.pid
         let headWid = windowMRU.globalOrder.first
         let activeWid = PrimedSelection.resolveActiveWindowID(
-            prefetchedWindowID: prefetchedFocusedWindowID,
+            prefetchedWindowID: knownActiveWid,
             globalOrderHead: headWid,
             globalOrderHeadPid: headWid.flatMap { windowMRU.pid(for: $0) },
             frontPid: frontPid,
