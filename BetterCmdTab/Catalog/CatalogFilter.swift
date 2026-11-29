@@ -47,6 +47,26 @@ enum CatalogFilter {
         var isIdentity: Bool {
             hideModes.isEmpty && pinned.isEmpty && showMinimized && showHidden && showWindowless && spaceScope == .allSpaces && sortOrder == .mru
         }
+
+        /// Variant for quick-tap global window switching: keeps visibility,
+        /// hide-rule, title-exclusion and Space-scope filters while stripping
+        /// pinned reordering, non-MRU app sorts and windowless rows.
+        var forGlobalWindowQuickSwitch: Config {
+            Config(
+                hideModes: hideModes,
+                excludedTitleFragments: excludedTitleFragments,
+                pinned: [],
+                showMinimized: showMinimized,
+                showHidden: showHidden,
+                showWindowless: false,
+                spaceScope: spaceScope,
+                sortOrder: .mru,
+                sinkHiddenApps: sinkHiddenApps,
+                sinkMinimizedWindows: sinkMinimizedWindows,
+                excludedPid: excludedPid,
+                excludedBundleID: excludedBundleID
+            )
+        }
     }
 
     nonisolated static func config() -> Config {

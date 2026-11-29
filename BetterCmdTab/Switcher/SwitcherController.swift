@@ -119,9 +119,33 @@ final class SwitcherController: SwitcherViewDelegate {
     /// app-grouped orders but not for `.mruWindows`, where the list is
     /// window-level: there a forward tap must land on the second-most-recent
     /// *window*, not the second app's first window. This raw step count maps
-    /// onto the window rows in `reveal()` / `commit()` for that mode, from the current
+    /// onto the window rows in `reveal()` for that mode, from the current
     /// window (`primedRecencyIndex`). With the current app left out of the list, a forward tap seeds 0.
     private var primedStepDelta: Int = 0
+    /// Unclamped net step count for quick-tap global window switching (`+1` on
+    /// first forward press, `-1` on first backward press), independent of app
+    /// count, middle-selection mode, or excluded-app index adjustments.
+    private var primedWindowStepDelta: Int = 0
+    private var hasSeededInitialZOrder = false
+    /// Guards rapid consecutive quick taps against stale `NSWorkspace` / AX
+    /// focus reads from the window just switched away from while macOS is still
+    /// completing the prior activation.
+    private struct PendingCommitTarget {
+        let pid: pid_t
+        let wid: CGWindowID
+        let previousPid: pid_t?
+        let previousWid: CGWindowID?
+        let expiresAt: ContinuousClock.Instant
+    }
+    private var pendingCommitTarget: PendingCommitTarget?
+    private var activePendingCommit: PendingCommitTarget? {
+        guard let pending = pendingCommitTarget else { return nil }
+        if ContinuousClock.now >= pending.expiresAt {
+            pendingCommitTarget = nil
+            return nil
+        }
+        return pending
+    }
     /// Index the frontmost app would hold in `primedApps` when the list leaves it out,
     /// excluded (#190) or filtered like a windowless Finder (#278), so the app after it
     /// holds that index. nil while the frontmost app is listed.
@@ -495,6 +519,7 @@ final class SwitcherController: SwitcherViewDelegate {
     /// path on the synchronous AX read. Consumed and cleared by `reveal()`.
     private var prefetchedFocusedWindow: AXUIElement?
     private var prefetchedFocusedWindowTitle = ""
+    private var prefetchedFocusedWindowID: CGWindowID = 0
     /// Target screen resolved during the primed prefetch for `.activeWindow`,
     /// copied into `openTargetScreen` by `reveal()` (mirrors
     /// `prefetchedFocusedWindow`).
@@ -606,7 +631,9 @@ final class SwitcherController: SwitcherViewDelegate {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 if let pid, pid != selfPid {
+                    self.pendingCommitTarget = nil
                     self.mru.bump(pid)
+                    self.cache.retryFailedAXObserver(forPid: pid)
                     self.handleFocusChange(pid: pid)
                 }
                 self.updateTriggerSuppression()
@@ -652,6 +679,7 @@ final class SwitcherController: SwitcherViewDelegate {
         // The PID may be recycled before its bounded AX read lands; without a
         // per-flight token that late result could be attributed to the new app.
         focusSyncTokens.removeValue(forKey: pid)
+        windowMRU.removeApp(pid: pid)
         // The app is gone — stop suppressing it (no-op if it was a window close,
         // not a quit). Done before the guard so an optimistically-removed quit
         // pid is always cleared.
@@ -713,9 +741,30 @@ final class SwitcherController: SwitcherViewDelegate {
         cache.start(mru: mru)
         // Focus changes don't change any app's window set, so the cache routes
         // them here instead of paying a full per-pid AX re-scan: just nudge the
-        // per-app window-MRU so the next reveal orders windows correctly.
+        // window-MRU so the next reveal or quick tap orders windows correctly.
         cache.onFocusChanged = { [weak self] pid in
-            self?.handleFocusChange(pid: pid)
+            guard let self else { return }
+            let frontPid = NSWorkspace.shared.frontmostApplication?.pid
+            guard pid == frontPid || pid == self.mru.order.first else { return }
+            if let pending = self.activePendingCommit,
+               pending.pid != pending.previousPid,
+               pid == pending.previousPid { return }
+            self.handleFocusChange(pid: pid)
+        }
+        cache.onWindowCreated = { [weak self] pid in
+            guard let self, pid == NSWorkspace.shared.frontmostApplication?.pid else { return }
+            self.handleFocusChange(pid: pid)
+        }
+        cache.onPidWindowsReconciled = { [weak self] pid, liveWids in
+            self?.windowMRU.reconcileWindows(forPid: pid, liveWindowIDs: liveWids)
+        }
+        cache.onInitialZOrderSeed = { [weak self] zOrder in
+            guard let self, !self.hasSeededInitialZOrder else { return }
+            self.hasSeededInitialZOrder = true
+            self.windowMRU.seedUnseen(windows: zOrder)
+        }
+        if let front = NSWorkspace.shared.frontmostApplication, front.pid != getpid() {
+            handleFocusChange(pid: front.pid)
         }
         // A window title changed while the switcher is open — refresh the
         // displayed titles (debounced) so they stay live, e.g. a browser tab
@@ -1575,6 +1624,51 @@ final class SwitcherController: SwitcherViewDelegate {
         primedByHeldChord && !scopedChord && !quickReleaseParksSticky
     }
 
+    /// Pure reveal-timer decision: holding ⌘Tab (not missed-released) presents the
+    /// existing full switcher; a quick tap whose modifier came up commits instead.
+    nonisolated static func shouldPresentOnRevealTimer(
+        phase: Phase,
+        primedByHeldChord: Bool,
+        scopedChord: Bool,
+        quickReleaseParksSticky: Bool,
+        holdReleaseMissed: Bool
+    ) -> Bool {
+        guard phase == .primed else { return false }
+        if shouldCommitPrimedOnMissedRelease(
+            primedByHeldChord: primedByHeldChord,
+            scopedChord: scopedChord,
+            quickReleaseParksSticky: quickReleaseParksSticky
+        ), holdReleaseMissed {
+            return false
+        }
+        return true
+    }
+
+    /// Pure guard against stale leave focus reads during a rapid consecutive
+    /// quick-tap before macOS finishes raising the prior commit's target window.
+    nonisolated static func shouldIgnoreStaleLeaveFocus(
+        pid: pid_t,
+        wid: CGWindowID,
+        pendingPid: pid_t,
+        previousPid: pid_t?,
+        previousWid: CGWindowID?
+    ) -> Bool {
+        if let previousPid, pid == previousPid, wid == 0 || wid == previousWid {
+            return true
+        }
+        if pid == pendingPid, let previousWid, wid == previousWid {
+            return true
+        }
+        return false
+    }
+
+    /// Pure quick-tap step accumulator: starts at ±1 from idle and accumulates
+    /// additional Tab/Shift-Tab presses while still `.primed`.
+    nonisolated static func nextQuickTapStep(currentDelta: Int?, pressDelta: Int) -> Int {
+        guard let currentDelta else { return pressDelta > 0 ? 1 : -1 }
+        return currentDelta + pressDelta
+    }
+
     /// Live check of `holdReleaseMissed`: session state, plus the HID state outside secure input.
     private func holdReleaseAlreadyMissed() -> Bool {
         // A disabled trigger (nil) contributes no mask, so it never counts as held.
@@ -1923,6 +2017,9 @@ final class SwitcherController: SwitcherViewDelegate {
         rows.removeAll()
         baseRows.removeAll()
         primedApps.removeAll()
+        primedWindowStepDelta = 0
+        pendingCommitTarget = nil
+        hasSeededInitialZOrder = false
         tabPrefetchCache.removeAll()
         tabPrefetchInFlight.removeAll()
         browserTabsFetchInFlight.removeAll()
@@ -2844,10 +2941,18 @@ final class SwitcherController: SwitcherViewDelegate {
         if let pid = activeFilterConfig?.excludedPid { apps.removeAll { $0.pid == pid } }
         return apps
     }
+    private func syncFrontmostRespectingPendingCommit() {
+        if let pending = activePendingCommit,
+           NSWorkspace.shared.frontmostApplication?.pid == pending.previousPid {
+            return
+        }
+        mru.syncFrontmost()
+    }
+
     private func advance(by delta: Int, wrap: Bool) {
         switch phase {
         case .idle:
-            mru.syncFrontmost()
+            syncFrontmostRespectingPendingCommit()
             resolveActiveOptions(for: .switchApps)
             primedApps = primedAppList()
             // No empty-list bail: with every app filtered out (e.g. a lone
@@ -2856,8 +2961,10 @@ final class SwitcherController: SwitcherViewDelegate {
             // held ⌘ still reveals the #31 empty state.
             switchSessionKind = .appSwitching
             startPrimed(delta: delta, sort: effective.sortOrder)
+            primedWindowStepDelta = Self.nextQuickTapStep(currentDelta: nil, pressDelta: delta)
             schedulePrimedReveal()
         case .primed:
+            primedWindowStepDelta = Self.nextQuickTapStep(currentDelta: primedWindowStepDelta, pressDelta: delta)
             guard !primedApps.isEmpty else { return }
             if wrap {
                 primedIndex = ((primedIndex + delta) % primedApps.count + primedApps.count) % primedApps.count
@@ -3264,6 +3371,7 @@ final class SwitcherController: SwitcherViewDelegate {
         openFocusedWindowTitle = ""
         prefetchedFocusedWindow = nil
         prefetchedFocusedWindowTitle = ""
+        prefetchedFocusedWindowID = 0
     }
 
     /// Resolve the frontmost app's focused window off the main thread during the
@@ -3302,8 +3410,18 @@ final class SwitcherController: SwitcherViewDelegate {
                 // The wid was resolved on the same off-main pass, so this costs
                 // the reveal path nothing. Skipped once the session is over
                 // (`.idle`): the commit already bumped its target, and a late
-                // stale anchor must not outrank it.
-                if wid != 0, self.phase != .idle {
+                // stale anchor must not outrank it. Also skipped if a rapid
+                // consecutive quick-tap is still switching away from `pid`/`wid`.
+                let staleLeaveBump = self.activePendingCommit.map {
+                    Self.shouldIgnoreStaleLeaveFocus(
+                        pid: pid,
+                        wid: wid,
+                        pendingPid: $0.pid,
+                        previousPid: $0.previousPid,
+                        previousWid: $0.previousWid
+                    )
+                } ?? false
+                if wid != 0, self.phase != .idle, !staleLeaveBump {
                     self.windowMRU.bump(pid: pid, wid: wid)
                     self.recaptureLeavingWindow(wid)
                 }
@@ -3315,6 +3433,7 @@ final class SwitcherController: SwitcherViewDelegate {
                 guard self.phase == .primed else { return }
                 self.prefetchedFocusedWindow = window
                 self.prefetchedFocusedWindowTitle = title
+                self.prefetchedFocusedWindowID = staleLeaveBump ? 0 : wid
                 self.prefetchedTarget = target.flatMap { self.screen(for: $0) }.map { (need, $0) }
             }
         }
@@ -3335,16 +3454,18 @@ final class SwitcherController: SwitcherViewDelegate {
         // dismiss. Cheap — one flags read on the cold reveal path, taken only for
         // the open kinds that gate allows (see the predicate's doc for why gesture,
         // scoped and quick-tap-stay-open sessions are excluded).
-        if Self.shouldCommitPrimedOnMissedRelease(
+        if !Self.shouldPresentOnRevealTimer(
+            phase: phase,
             primedByHeldChord: primedByHeldChord,
             scopedChord: scopedHoldModifierMask != nil,
-            quickReleaseParksSticky: quickReleaseParksSticky
-        ), holdReleaseAlreadyMissed() {
+            quickReleaseParksSticky: quickReleaseParksSticky,
+            holdReleaseMissed: holdReleaseAlreadyMissed()
+        ) {
             commit()
             return
         }
         tabDrillHint = nil
-        mru.syncFrontmost()
+        syncFrontmostRespectingPendingCommit()
         // Remember who was frontmost so `cancel()` can restore them — captured
         // before `panel.present()` activates us (which it does so the server
         // renders the glass backdrop active). Ignore us as the "previous" app.
@@ -3450,14 +3571,19 @@ final class SwitcherController: SwitcherViewDelegate {
         // cold placeholder rows have no windows yet, so `applyFullSnapshot`
         // applies the scope once the real scan lands. nil scope (normal ⌘Tab)
         // leaves rows untouched.
-        var sortedRows = applyPerAppWindowMRU(applyWindowMRUSort(
-            Log.reveal.withIntervalSignpost("catalog.rows") { cache.rows(orderedBy: mru.order, filter: activeFilterConfig) }
-        ))
+        let rawCachedRows = Log.reveal.withIntervalSignpost("catalog.rows") {
+            cache.rows(orderedBy: mru.order, filter: activeFilterConfig)
+        }
+        if effective.sortOrder == .mru || effective.sortOrder == .mruWindows {
+            syncFrontWindowMRUIfNeeded(using: rawCachedRows)
+        }
+        var sortedRows = applyPerAppWindowMRU(applyWindowMRUSort(rawCachedRows))
         let hadCachedRows = !sortedRows.isEmpty
         if let scope = activeScope, hadCachedRows {
             sortedRows = scopeFiltered(sortedRows, scope: scope)
         }
         let cachedRows = applyApplicationsOnly(sortedRows)
+        var anchoredGlobalWindowID: CGWindowID?
         if !cachedRows.isEmpty {
             baseRows = cachedRows
             rows = baseRows
@@ -3473,6 +3599,20 @@ final class SwitcherController: SwitcherViewDelegate {
             } else if effective.sortOrder == .mruWindows {
                 // Window-level list: `primedStepDelta` counts taps from the current window.
                 index = primedRecencyIndex(in: rows)
+            } else if switchSessionKind == .appSwitching,
+                      !applicationsCollapseActive,
+                      effective.sortOrder == .mru,
+                      let targetWid = primedGlobalWindowTargetRow(logLabel: "revealTab")?.target.cgWindowID,
+                      let match = PrimedSelection.globalWindowRevealIndex(
+                        candidateWindowIDs: rows.map(\.cgWindowID),
+                        targetWindowID: targetWid,
+                        isScoped: false,
+                        applicationsCollapseActive: applicationsCollapseActive,
+                        sortOrder: effective.sortOrder,
+                        isAppSwitchingSession: true
+                      ) {
+                index = match
+                anchoredGlobalWindowID = targetWid
             } else if let pid = eligiblePrimedApp(in: cachedRows, scope: activeFilterConfig?.spaceScope ?? Preferences.storedSpaceScope(.standard))?.pid ?? targetPid,
                       let match = rows.firstIndex(where: { $0.pid == pid }) {
                 // Space remap, as commit() does, so a held panel selects the app a quick tap would.
@@ -3533,18 +3673,19 @@ final class SwitcherController: SwitcherViewDelegate {
             labels = baseLabels
             index = primedRecencyIndex(in: rows)
         } else if Self.rowsDifferVisibly(expandedAtReveal, baseRows) {
-            // Window-level mode anchors on the selected *window*; matching by pid
-            // would snap a non-first window back to its app's first row. Preserve
-            // it by row identity instead. App-grouped modes keep the pid anchor.
-            let inWindowMode = effective.sortOrder == .mruWindows
-            let windowKey = inWindowMode ? selectionKey() : nil
+            // Window-level mode (or a global-window reveal anchor) anchors on the
+            // selected *window*; matching by pid would snap a non-first window back
+            // to its app's first row. Preserve it by window identity instead.
+            // App-grouped modes without a window anchor keep the pid anchor.
+            let preserveWindowAnchor = effective.sortOrder == .mruWindows || anchoredGlobalWindowID != nil
+            let windowKey = preserveWindowAnchor ? selectionKey() : nil
             let selectedPid = rows.indices.contains(index) ? rows[index].pid : targetPid
             // The stepped-to window's element, so a browser window whose AX title
             // didn't survive expansion (Chrome's " — <browser>" suffix, trimmed
             // whitespace, a duplicate title) lands on its active tab instead of the
             // pid match's first row, i.e. tab 1 (#39). Window mode only — app-grouped
-            // modes intentionally keep the pid anchor.
-            let selectedWindow = (inWindowMode && rows.indices.contains(index)) ? rows[index].window : nil
+            // modes without a window anchor intentionally keep the pid anchor.
+            let selectedWindow = (preserveWindowAnchor && rows.indices.contains(index)) ? rows[index].window : nil
             baseRows = expandedAtReveal
             rows = baseRows
             labels = baseLabels
@@ -3553,6 +3694,9 @@ final class SwitcherController: SwitcherViewDelegate {
             } else if let win = selectedWindow,
                       let active = browserTabsCache[AXRef(element: win)]?.activeIndex,
                       let match = Self.activeBrowserTabIndex(in: rows, window: AXRef(element: win), activeTabIndex: active) {
+                index = match
+            } else if let wid = anchoredGlobalWindowID, wid != 0,
+                      let match = rows.firstIndex(where: { $0.cgWindowID == wid }) {
                 index = match
             } else if let pid = selectedPid, let match = rows.firstIndex(where: { $0.pid == pid }) {
                 index = match
@@ -3748,16 +3892,20 @@ final class SwitcherController: SwitcherViewDelegate {
         // sink to the end (matching `.mru` and the rest of the app) while recency
         // order is preserved within each bucket. Then re-pin.
         let ranked = windowMRU.sortRowsGlobally(stable)
+        let bucketed = sortByStatusPriority(ranked)
+        return CatalogFilter.pinnedToFront(bucketed, Preferences.shared.pinnedBundleIDs)
+    }
+
+    private func sortByStatusPriority(_ rows: [SwitcherRow]) -> [SwitcherRow] {
         let sinkHiddenApps = Preferences.shared.sinkHiddenApps
         let sinkMinimized = Preferences.shared.sinkMinimizedWindows
-        let bucketed = ranked.enumerated()
+        return rows.enumerated()
             .sorted { lhs, rhs in
                 let lp = AppCatalogCache.statusPriority(lhs.element, sinkHiddenApps: sinkHiddenApps, sinkMinimizedWindows: sinkMinimized)
                 let rp = AppCatalogCache.statusPriority(rhs.element, sinkHiddenApps: sinkHiddenApps, sinkMinimizedWindows: sinkMinimized)
                 return lp != rp ? lp < rp : lhs.offset < rhs.offset
             }
             .map(\.element)
-        return CatalogFilter.pinnedToFront(bucketed, Preferences.shared.pinnedBundleIDs)
     }
 
     /// App-grouped sorts only: re-order each app's window rows by per-app
@@ -3976,8 +4124,9 @@ final class SwitcherController: SwitcherViewDelegate {
     /// pid's focused window off-main (the AX query can stall on an unresponsive
     /// app), then bump the window MRU on main. Coalesced per pid.
     /// An empty resolve for the frontmost app is re-asked on FocusResolveRetry.delays.
-    private func handleFocusChange(pid: pid_t, attempt: Int = 0) {
+    private func handleFocusChange(pid: pid_t, attempt: Int = 0, epoch: UInt64? = nil) {
         guard focusSync.begin(pid) else { return }
+        let focusEpoch = epoch ?? windowMRU.allocateEpoch()
         nextFocusSyncToken &+= 1
         if nextFocusSyncToken == 0 { nextFocusSyncToken = 1 }
         let token = nextFocusSyncToken
@@ -3998,11 +4147,24 @@ final class SwitcherController: SwitcherViewDelegate {
                 if isCurrent {
                     self.focusSyncTokens.removeValue(forKey: pid)
                     let isFrontmost = NSWorkspace.shared.frontmostApplication?.pid == pid
-                    let mayBump = FocusResolveRetry.mayBump(attempt: attempt, resolved: wid != 0, isFrontmost: isFrontmost)
-                    if mayBump { self.windowMRU.bump(pid: pid, wid: wid) }
+                    var mayBump = FocusResolveRetry.mayBump(attempt: attempt, resolved: wid != 0, isFrontmost: isFrontmost)
+                    if let pending = self.activePendingCommit, wid != 0 {
+                        if wid == pending.wid {
+                            self.pendingCommitTarget = nil
+                        } else if Self.shouldIgnoreStaleLeaveFocus(
+                            pid: pid,
+                            wid: wid,
+                            pendingPid: pending.pid,
+                            previousPid: pending.previousPid,
+                            previousWid: pending.previousWid
+                        ) {
+                            mayBump = false
+                        }
+                    }
+                    if mayBump { self.windowMRU.bump(pid: pid, wid: wid, epoch: focusEpoch) }
                     self.focusResolveRetries.removeValue(forKey: pid)?.cancel()
                     if let delay = FocusResolveRetry.delay(afterAttempt: attempt, resolved: wid != 0, isFrontmost: isFrontmost) {
-                        self.scheduleFocusResolveRetry(pid: pid, attempt: attempt, delay: delay)
+                        self.scheduleFocusResolveRetry(pid: pid, attempt: attempt, delay: delay, epoch: focusEpoch)
                     }
                     if feedTabMRU, mayBump {
                         if isBrowser, let title = info?.title,
@@ -4023,14 +4185,14 @@ final class SwitcherController: SwitcherViewDelegate {
     /// One pending re-ask per pid: activation and AX focus both land empty for a hung app.
     private var focusResolveRetries: [pid_t: DispatchWorkItem] = [:]
 
-    private func scheduleFocusResolveRetry(pid: pid_t, attempt: Int, delay: TimeInterval) {
+    private func scheduleFocusResolveRetry(pid: pid_t, attempt: Int, delay: TimeInterval, epoch: UInt64) {
         Log.mru.debug("focus resolve empty pid=\(pid, privacy: .public) attempt=\(attempt, privacy: .public)")
         let retry = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.focusResolveRetries.removeValue(forKey: pid)
             guard !self.didShutdown,
                   NSWorkspace.shared.frontmostApplication?.pid == pid else { return }
-            self.handleFocusChange(pid: pid, attempt: attempt + 1)
+            self.handleFocusChange(pid: pid, attempt: attempt + 1, epoch: epoch)
         }
         focusResolveRetries[pid] = retry
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: retry)
@@ -4527,59 +4689,7 @@ final class SwitcherController: SwitcherViewDelegate {
         return candidates[target]
     }
 
-    /// The row a quick ⌘⇥ tap would activate: the eligible app's most recently
-    /// used catalogued window, or its scoped windowless row under a narrowed
-    /// scope. `rows` is the `applyPerAppWindowMRU`-sorted scoped list built by
-    /// commit(), so the first windowed row for a pid is the app's window-MRU
-    /// front (#83); under `.mru` with tab recency a browser gets its most recently
-    /// used tab row.
-    ///
-    /// While the panel collapses to one row per app, that leading row is not
-    /// necessarily the one the panel would show: with `sinkMinimizedWindows` on,
-    /// `collapseToApplications` elects the app's first *visible* window, and a
-    /// just-minimized window can still lead the run on recency alone — a same-pid
-    /// run can straddle the bucket boundary, and under `.alphabetical` /
-    /// `.launchOrder` an app's rows are contiguous across status buckets outright.
-    /// Committing it would un-minimize a window the user deliberately put away
-    /// (`Activator` un-minimizes whatever it is handed), so mirror the panel's
-    /// election here — `quickTapMatchesPanelElection` pins that both paths apply
-    /// the same election rule to the same rows. The two row sets are not
-    /// identical, though: the panel reveal scope-filters before collapsing while
-    /// this path does not, so a scoped shortcut can still land on a different
-    /// window. Both halves of the sinking gate matter:
-    /// expanded (per-window) lists keep the plain first-row behavior, where each
-    /// window is its own row and the leading one is genuinely what the panel
-    /// selects, and with sinking off recency wins outright (#159).
-    ///
-    /// nil — a windowless app under All Spaces, a cold cache, or a narrowed
-    /// scope with no eligible app — makes commit() fall back or no-op.
-    private func primedAppTargetRow(in rows: [SwitcherRow], scope: SpaceScope) -> SwitcherRow? {
-        guard let app = eligiblePrimedApp(in: rows, scope: scope) else { return nil }
-        let pid = app.pid
-        // Choose the application before expanding its tabs: a quick app switch
-        // must still step between applications, never between the current app's
-        // tabs.
-        let candidates: [SwitcherRow]
-        if browserTabMRUActive, effective.sortOrder == .mru,
-           !collapsesApp(bundleID: app.bundleIdentifier),
-           BrowserTabs.Family.from(bundleID: app.bundleIdentifier) != nil {
-            candidates = applyBrowserTabMRU(expandBrowserTabs(rows.filter { $0.pid == pid }))
-        } else {
-            candidates = rows
-        }
-        let requiresWindow = scope == .allSpaces
-        return Self.primedTargetIndex(
-            count: candidates.count,
-            preferVisible: collapsesApp(bundleID: app.bundleIdentifier) && sinksMinimizedWindows,
-            eligible: { candidates[$0].pid == pid && (!requiresWindow || candidates[$0].window != nil) },
-            isMinimized: { candidates[$0].isMinimized }
-        ).map { candidates[$0] }
-    }
-
-    /// Pure index-level core of `primedAppTargetRow` (split out for unit tests,
-    /// like `PrimedSelection.eligibleIndex`). Returns the first eligible index, upgraded to
-    /// the first eligible non-minimized one when `preferVisible` is set and any
-    /// exists. Single pass, no allocation — this is the hottest commit path.
+    /// Pure index-level core of visible-window election (#159), kept for tests.
     nonisolated static func primedTargetIndex(
         count: Int,
         preferVisible: Bool,
@@ -4612,22 +4722,66 @@ final class SwitcherController: SwitcherViewDelegate {
         ).map { primedApps[$0] }
     }
 
-    /// The window row a `.mruWindows` fast tap-release should activate: the
-    /// globally window-MRU-sorted rows stepped by `primedStepDelta` from the
-    /// current window (`primedRecencyIndex`), mirroring the default selection
-    /// `reveal()` lands on
-    /// when the panel actually shows. nil if no windowed rows are catalogued yet.
-    private func primedWindowMRUTargetRow() -> SwitcherRow? {
-        // Signposted so the fast tap-release sort cost can be read in Instruments
-        // (Points of Interest, category "reveal"); near-zero when not recording.
-        // Reuses `applyWindowMRUSort` + `applyApplicationsOnly` deliberately so the
-        // row a fast tap activates is byte-identical to the one a held-open panel
-        // would select (the held panel collapses after the sort — see `reveal()`).
-        let sorted = Log.reveal.withIntervalSignpost("primed.windowMRU") {
-            applyApplicationsOnly(applyWindowMRUSort(cache.rows(orderedBy: mru.order, filter: activeFilterConfig)))
+    /// Reconcile the frontmost app's live WindowServer front window into
+    /// `windowMRU` before ranking or computing a target index so fast within-app
+    /// switches never read stale AX order.
+    private func syncFrontWindowMRUIfNeeded(using windowRows: [SwitcherRow]) {
+        guard activePendingCommit == nil,
+              let frontPid = NSWorkspace.shared.frontmostApplication?.pid,
+              frontPid != getpid() else { return }
+        let validWids = Set(windowRows.lazy.filter { $0.pid == frontPid && $0.cgWindowID != 0 }.map(\.cgWindowID))
+        guard !validWids.isEmpty else { return }
+        let liveFrontWid = WindowMRUTracker.frontmostOnScreenWindowID(forPid: frontPid, validWids: validWids)
+        if liveFrontWid != 0, windowMRU.globalOrder.first != liveFrontWid {
+            windowMRU.bump(pid: frontPid, wid: liveFrontWid)
         }
-        guard !sorted.isEmpty else { return nil }
-        return sorted[primedRecencyIndex(in: sorted)]
+    }
+
+    /// The individual window a quick ⌘Tab tap-release (or held ⌘Tab initial
+    /// panel selection) should activate: globally ordered across all applications
+    /// by window MRU (`WindowMRUTracker.globalOrder`), never collapsed to apps or
+    /// distorted by pinned apps, with closed or unavailable windows pruned on the fly.
+    private func primedGlobalWindowTargetRow(logLabel: String = "quickTab") -> (target: SwitcherRow, previousActiveWid: CGWindowID?)? {
+        let quickFilter = (activeFilterConfig ?? CatalogFilter.config()).forGlobalWindowQuickSwitch
+        let rawRows = cache.rows(orderedBy: mru.order, filter: quickFilter)
+        let windowRows = rawRows.filter { $0.window != nil && $0.cgWindowID != 0 }
+        syncFrontWindowMRUIfNeeded(using: windowRows)
+        let candidates = Log.reveal.withIntervalSignpost("primed.globalWindowMRU") {
+            sortByStatusPriority(windowMRU.sortRowsGlobally(windowRows))
+        }
+        guard !candidates.isEmpty else { return nil }
+        let frontPid = activePendingCommit?.pid ?? mru.order.first ?? NSWorkspace.shared.frontmostApplication?.pid
+        let headWid = windowMRU.globalOrder.first
+        let activeWid = PrimedSelection.resolveActiveWindowID(
+            prefetchedWindowID: prefetchedFocusedWindowID,
+            globalOrderHead: headWid,
+            globalOrderHeadPid: headWid.flatMap { windowMRU.pid(for: $0) },
+            frontPid: frontPid,
+            firstCandidateWid: candidates.first?.cgWindowID,
+            firstCandidatePid: candidates.first?.pid
+        )
+        let candidateWids = candidates.map(\.cgWindowID)
+        guard let targetIdx = PrimedSelection.globalWindowTargetIndex(
+            candidateWindowIDs: candidateWids,
+            activeWindowID: activeWid,
+            step: primedWindowStepDelta,
+            isAvailable: { idx in
+                let candidate = candidates[idx]
+                if candidate.app?.isTerminated == true {
+                    windowMRU.removeWindow(candidate.cgWindowID)
+                    return false
+                }
+                if !WindowMRUTracker.isWindowLiveOnServer(candidate.cgWindowID) {
+                    windowMRU.removeWindow(candidate.cgWindowID)
+                    return false
+                }
+                return true
+            }
+        ) else { return nil }
+        let picked = candidates[targetIdx]
+        let summary = candidates.prefix(6).map { "\($0.pid ?? -1):\($0.cgWindowID)" }.joined(separator: ",")
+        Log.switcher.info("\(logLabel, privacy: .public) frontPid=\(frontPid ?? -1, privacy: .public) activeWid=\(activeWid ?? 0, privacy: .public) step=\(self.primedWindowStepDelta, privacy: .public) picked=\(picked.pid ?? -1, privacy: .public):\(picked.cgWindowID, privacy: .public) top=[\(summary, privacy: .public)]")
+        return (picked, activeWid)
     }
 
     /// The row a browser-tab-MRU fast tap-release should activate: the fully
@@ -4785,42 +4939,30 @@ final class SwitcherController: SwitcherViewDelegate {
                 // switcher would have selected, stepped by unified tab recency, so a
                 // quick ⌘⇥ returns to the previous *tab* exactly like the panel.
                 pendingActivation = activation(for: row, selectTab: true, instantSpace: instantSpace, completion: finishDismiss)
-            } else if effective.sortOrder == .mruWindows,
-                      let row = primedWindowMRUTargetRow() {
-                // Window-level fast tap-release: activate the window the visible
-                // switcher would have selected (stepped by recency, not by app),
-                // so a quick ⌘⇥ toggles windows exactly like the panel would.
+            } else if let pick = primedGlobalWindowTargetRow() {
+                // Windows-style global window MRU on quick ⌘Tab: activate the
+                // globally previous active window regardless of owning app or
+                // full-switcher sort/collapse settings.
+                let row = pick.target
                 if let p = row.pid { mru.bump(p) }
                 bumpWindowMRUIfPossible(for: row)
-                pendingActivation = { Activator.activate(row, instantSpace: instantSpace, completion: finishDismiss) }
-            } else {
-                let scope = (activeFilterConfig ?? CatalogFilter.config()).spaceScope
-                // Warm cache ONLY — commit() is the hottest path, so this must
-                // never trigger a synchronous cross-process AppCatalog.snapshot().
-                // Under All Spaces the target app is primed directly, so skip
-                // the rows build when nothing is primed (#112 no-op tap).
-                let rows = scope == .allSpaces && !primedApps.indices.contains(primedIndex)
-                    ? []
-                    : applyPerAppWindowMRU(cache.rows(orderedBy: mru.order, filter: activeFilterConfig))
-                if let row = primedAppTargetRow(in: rows, scope: scope) {
-                    // Under a narrowed Space scope the app-level MRU step is
-                    // remapped onto apps still represented by scoped rows, so a
-                    // tap can't fall back to an app on another Space.
-                    // A browser tab switches only with tab drill-in on; otherwise its window is raised.
-                    pendingActivation = activation(for: row, selectTab: Preferences.shared.tabDrillEnabled,
-                                                   instantSpace: instantSpace, completion: finishDismiss)
-                } else if scope == .allSpaces || !cache.hasCompletedFullScan,
-                          primedApps.indices.contains(primedIndex) {
-                    // Raw-MRU fallback: a windowless app under All Spaces, or a
-                    // cold cache (no full scan yet at boot/AX-regrant — "cache
-                    // empty" means "unknown", not "nothing on this Space", and
-                    // a dead ⌘⇥ is worse than a possible Space jump in those
-                    // first seconds). A narrowed scope with a scanned cache and
-                    // no eligible app stays a no-op.
-                    let app = primedApps[primedIndex]
-                    mru.bump(app.pid)
-                    pendingActivation = { Activator.activateApp(app, completion: finishDismiss) }
+                if let pid = row.pid, row.cgWindowID != 0 {
+                    pendingCommitTarget = PendingCommitTarget(
+                        pid: pid,
+                        wid: row.cgWindowID,
+                        previousPid: NSWorkspace.shared.frontmostApplication?.pid,
+                        previousWid: pick.previousActiveWid,
+                        expiresAt: ContinuousClock.now + .milliseconds(400)
+                    )
                 }
+                pendingActivation = { Activator.activate(row, instantSpace: instantSpace, completion: finishDismiss) }
+            } else if !cache.hasCompletedFullScan,
+                      primedApps.indices.contains(primedIndex) {
+                // Raw-MRU fallback during the brief cold-cache window at boot/
+                // AX-regrant before the first full window scan lands.
+                let app = primedApps[primedIndex]
+                mru.bump(app.pid)
+                pendingActivation = { Activator.activateApp(app, completion: finishDismiss) }
             }
         case .idle:
             break
@@ -4843,6 +4985,7 @@ final class SwitcherController: SwitcherViewDelegate {
             endCommitInterval(commitInterval, startedAt: commitStart)
         }
         primedApps = []
+        primedWindowStepDelta = 0
         rows = []
         baseRows = []
         windowsOnlyMode = false
@@ -4887,6 +5030,7 @@ final class SwitcherController: SwitcherViewDelegate {
         dockBadgeObserver.stop()
         panel.dismiss { [weak self] in self?.releaseIdleViews() }
         primedApps = []
+        primedWindowStepDelta = 0
         rows = []
         baseRows = []
         windowsOnlyMode = false
@@ -5092,6 +5236,7 @@ final class SwitcherController: SwitcherViewDelegate {
     private func closeDrilledWindow() {
         guard let row = visibleActionTarget, let closed = row.window else { return }
         recordClosedTombstone(for: row)
+        if row.cgWindowID != 0 { windowMRU.removeWindow(row.cgWindowID) }
         Activator.closeWindow(row)
         if row.isFullscreen {
             cancel()
@@ -5619,6 +5764,7 @@ final class SwitcherController: SwitcherViewDelegate {
         tabPrefetchTimer?.invalidate()
         tabPrefetchTimer = nil
         primedApps = []
+        primedWindowStepDelta = 0
         rows = []
         baseRows = []
         // Match commit()/cancel(): a drill committed out of the ⌘` panel must
@@ -5693,6 +5839,7 @@ final class SwitcherController: SwitcherViewDelegate {
         }
 
         recordClosedTombstone(for: row)
+        if row.cgWindowID != 0 { windowMRU.removeWindow(row.cgWindowID) }
         Activator.closeWindow(row)
 
         // Remove the exact closed window from the canonical set. Match the AX

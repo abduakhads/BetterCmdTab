@@ -14,19 +14,18 @@ import CoreGraphics
 final class WindowMRUTracker {
     private var order: [pid_t: [CGWindowID]] = [:]
     /// Flat cross-app window recency, newest first, backing the `.mruWindows`
-    /// sort order. Maintained alongside the per-app `order` map by `bump`.
-    /// Ids of a terminated app are purged by the termination observer;
-    /// `globalCap` bounds growth from windows that close while their app
-    /// lives (dead ids never match a live row, so they are harmless to rank).
-    private var globalOrder: [CGWindowID] = []
+    /// sort order and global quick-tap window switching. Maintained alongside
+    /// the per-app `order` map by `bump`, and pruned on window close (`removeWindow`
+    /// / `reconcileWindows`) and app termination (`removeApp`).
+    private(set) var globalOrder: [CGWindowID] = []
+    private var widToPid: [CGWindowID: pid_t] = [:]
+    private var windowEpochs: [CGWindowID: UInt64] = [:]
+    private var nextEpoch: UInt64 = 0
     private let globalCap = 200
     private var termObserver: NSObjectProtocol?
-    /// Hard ceiling on remembered windows per app. `bump` only ever prepends,
+    /// Hard ceiling on remembered windows per app. `bump` only ever inserts,
     /// so without a cap a long-running app that opens and closes many windows
-    /// would accumulate dead CGWindowIDs for its whole lifetime. This cap
-    /// (plus removal on app termination) is the only cleanup — the rows
-    /// reaching `sortRows` are display-filtered, so pruning against them
-    /// would erase recency of live windows (see `sortRows(_:by:)`).
+    /// would accumulate dead CGWindowIDs if a close notification were missed.
     private let perAppCap = 64
 
     func start() {
@@ -40,13 +39,7 @@ final class WindowMRUTracker {
             guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
             let pid = app.pid
             MainActor.assumeIsolated {
-                guard let self else { return }
-                // Confirmed-dead purge: the app is gone, so every window we
-                // remembered for it is too.
-                if let dead = self.order.removeValue(forKey: pid), !dead.isEmpty {
-                    let deadSet = Set(dead)
-                    self.globalOrder.removeAll { deadSet.contains($0) }
-                }
+                self?.removeApp(pid: pid)
             }
         }
     }
@@ -62,17 +55,165 @@ final class WindowMRUTracker {
         tearDownOnMainActor { stop() }
     }
 
+    /// Allocate a monotonic focus epoch on the main actor before dispatching an
+    /// off-main AX focus query, so a slow response arriving after a newer focus
+    /// change slots chronologically behind it rather than jumping to index 0.
+    func allocateEpoch() -> UInt64 {
+        nextEpoch &+= 1
+        if nextEpoch == 0 { nextEpoch = 1 }
+        return nextEpoch
+    }
+
     func bump(pid: pid_t, wid: CGWindowID) {
+        bump(pid: pid, wid: wid, epoch: allocateEpoch())
+    }
+
+    func bump(pid: pid_t, wid: CGWindowID, epoch: UInt64) {
         guard wid != 0 else { return }
+        if epoch > nextEpoch { nextEpoch = epoch }
+        if let prior = windowEpochs[wid], prior >= epoch { return }
+
+        if let oldPid = widToPid[wid], oldPid != pid {
+            order[oldPid]?.removeAll { $0 == wid }
+            if order[oldPid]?.isEmpty == true { order.removeValue(forKey: oldPid) }
+        }
+        widToPid[wid] = pid
+        windowEpochs[wid] = epoch
+
         var list = order[pid] ?? []
         list.removeAll { $0 == wid }
-        list.insert(wid, at: 0)
+        let perAppIdx = list.firstIndex { (windowEpochs[$0] ?? 0) <= epoch } ?? list.endIndex
+        list.insert(wid, at: perAppIdx)
         if list.count > perAppCap { list.removeLast(list.count - perAppCap) }
         order[pid] = list
 
         globalOrder.removeAll { $0 == wid }
-        globalOrder.insert(wid, at: 0)
-        if globalOrder.count > globalCap { globalOrder.removeLast(globalOrder.count - globalCap) }
+        let globalIdx = globalOrder.firstIndex { (windowEpochs[$0] ?? 0) <= epoch } ?? globalOrder.endIndex
+        globalOrder.insert(wid, at: globalIdx)
+        if globalOrder.count > globalCap {
+            let evicted = globalOrder[globalCap...]
+            globalOrder.removeLast(globalOrder.count - globalCap)
+            for deadWid in evicted {
+                if let owner = widToPid[deadWid], order[owner]?.contains(deadWid) != true {
+                    widToPid.removeValue(forKey: deadWid)
+                    windowEpochs.removeValue(forKey: deadWid)
+                }
+            }
+        }
+    }
+
+    /// Seed previously unseen windows in front-to-back WindowServer z-order at
+    /// the tail of `globalOrder` without disturbing any already-recorded MRU entries.
+    func seedUnseen(windows: [(pid: pid_t, wid: CGWindowID)]) {
+        for (pid, wid) in windows {
+            guard wid != 0, widToPid[wid] == nil else { continue }
+            guard globalOrder.count < globalCap else { break }
+            widToPid[wid] = pid
+            windowEpochs[wid] = 0
+            globalOrder.append(wid)
+            var list = order[pid] ?? []
+            if list.count < perAppCap {
+                list.append(wid)
+                order[pid] = list
+            }
+        }
+    }
+
+    /// Remove a closed or otherwise unavailable window from both global and per-app MRU history.
+    func removeWindow(_ wid: CGWindowID) {
+        guard wid != 0 else { return }
+        globalOrder.removeAll { $0 == wid }
+        windowEpochs.removeValue(forKey: wid)
+        if let pid = widToPid.removeValue(forKey: wid) {
+            order[pid]?.removeAll { $0 == wid }
+            if order[pid]?.isEmpty == true { order.removeValue(forKey: pid) }
+        }
+    }
+
+    /// Purge all windows belonging to a terminated application.
+    func removeApp(pid: pid_t) {
+        var deadSet = Set(order.removeValue(forKey: pid) ?? [])
+        for (wid, owner) in widToPid where owner == pid {
+            deadSet.insert(wid)
+        }
+        guard !deadSet.isEmpty else { return }
+        globalOrder.removeAll { deadSet.contains($0) }
+        for wid in deadSet {
+            widToPid.removeValue(forKey: wid)
+            windowEpochs.removeValue(forKey: wid)
+        }
+    }
+
+    /// Prune closed windows for `pid` against the unfiltered live window IDs from
+    /// `AppCatalogCache`, preserving live windows on other Spaces or minimized.
+    func reconcileWindows(forPid pid: pid_t, liveWindowIDs: Set<CGWindowID>) {
+        var deadSet = Set<CGWindowID>()
+        if let list = order[pid] {
+            for wid in list where !liveWindowIDs.contains(wid) {
+                deadSet.insert(wid)
+            }
+        }
+        for (wid, owner) in widToPid where owner == pid && !liveWindowIDs.contains(wid) {
+            deadSet.insert(wid)
+        }
+        guard !deadSet.isEmpty else { return }
+        if var list = order[pid] {
+            list.removeAll { deadSet.contains($0) }
+            if list.isEmpty { order.removeValue(forKey: pid) } else { order[pid] = list }
+        }
+        globalOrder.removeAll { deadSet.contains($0) }
+        for wid in deadSet {
+            widToPid.removeValue(forKey: wid)
+            windowEpochs.removeValue(forKey: wid)
+        }
+    }
+
+    func pid(for wid: CGWindowID) -> pid_t? {
+        widToPid[wid]
+    }
+
+    func mostRecentWindow(forPid pid: pid_t) -> CGWindowID? {
+        order[pid]?.first
+    }
+
+    /// Fast WindowServer-only check (no target-app AX IPC) verifying `wid` still exists.
+    /// Fails open if WindowServer returns `nil`.
+    nonisolated static func isWindowLiveOnServer(_ wid: CGWindowID) -> Bool {
+        guard wid != 0 else { return false }
+        guard let info = CGWindowListCopyWindowInfo([.optionIncludingWindow], wid) as? [NSDictionary] else {
+            return true
+        }
+        return !info.isEmpty
+    }
+
+    /// Frontmost on-screen WindowServer id owned by `pid` among `validWids`
+    /// (zero target-app AX IPC). Used to self-heal `globalOrder` if an app
+    /// changed its focused window without delivering an AX focus notification.
+    nonisolated static func frontmostOnScreenWindowID(
+        forPid pid: pid_t,
+        validWids: Set<CGWindowID>
+    ) -> CGWindowID {
+        guard !validWids.isEmpty,
+              let entries = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [NSDictionary]
+        else { return 0 }
+        return firstMatchingOnScreenWindowID(entries: entries, forPid: pid, validWids: validWids)
+    }
+
+    nonisolated static func firstMatchingOnScreenWindowID(
+        entries: [NSDictionary],
+        forPid pid: pid_t,
+        validWids: Set<CGWindowID>
+    ) -> CGWindowID {
+        for entry in entries {
+            guard let ownerPID = entry[kCGWindowOwnerPID as String] as? pid_t,
+                  ownerPID == pid,
+                  let widNum = entry[kCGWindowNumber as String] as? Int else { continue }
+            let wid = CGWindowID(widNum)
+            if validWids.contains(wid) {
+                return wid
+            }
+        }
+        return 0
     }
 
     /// Resolve the pid's focused-window CGWindowID via a blocking AX query.

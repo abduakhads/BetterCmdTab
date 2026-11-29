@@ -142,6 +142,9 @@ final class AppCatalogCache {
         pidBumpPending.removeAll()
         pendingOneShotCompletions.removeAll()
         onFocusChanged = nil
+        onWindowCreated = nil
+        onPidWindowsReconciled = nil
+        onInitialZOrderSeed = nil
         onVisibleTitleChanged = nil
 
         let workspace = NSWorkspace.shared.notificationCenter
@@ -191,6 +194,16 @@ final class AppCatalogCache {
         axObserverFailures = failed
         for pid in failed { installAXObserver(forPid: pid) }
         bumpApps(pids: failed)
+    }
+
+    func retryFailedAXObserver(forPid pid: pid_t) {
+        guard axObserverFailures.contains(pid) else { return }
+        guard NSRunningApplication(processIdentifier: pid) != nil else {
+            axObserverFailures.remove(pid)
+            return
+        }
+        installAXObserver(forPid: pid)
+        bumpApps(pids: [pid])
     }
 
     /// A completed cache cannot be empty while a regular app is running.
@@ -368,7 +381,8 @@ final class AppCatalogCache {
         let gen = scanGeneration
         let lifecycle = lifecycleGeneration
         snapshotQueue.async { [weak self] in
-            let fresh = Self.computeEntries()
+            let snapshot = Self.computeEntries()
+            let fresh = snapshot.entries
             DispatchQueue.main.async {
                 guard let self, self.isRunning,
                       lifecycle == self.lifecycleGeneration else { return }
@@ -378,12 +392,17 @@ final class AppCatalogCache {
                 for (pid, entry) in fresh where (self.pidWriteGeneration[pid] ?? 0) <= gen {
                     self.entries[pid] = entry
                     self.pidWriteGeneration[pid] = gen
+                    if !snapshot.emptyWithExpected.contains(pid) {
+                        self.onPidWindowsReconciled?(pid, Self.liveWindowIDs(from: entry.windows))
+                    }
                 }
                 for (pid, _) in self.entries
                 where fresh[pid] == nil && (self.pidWriteGeneration[pid] ?? 0) <= gen {
                     self.entries.removeValue(forKey: pid)
+                    self.onPidWindowsReconciled?(pid, [])
                 }
                 self.hasCompletedFullScan = true
+                self.onInitialZOrderSeed?(snapshot.globalZOrder)
                 // Drop coverage memos for pids the merged cache no longer lists
                 // (terminated apps a missed observer teardown left behind); the
                 // memo stays valid across refresh otherwise — it's keyed on the
@@ -418,14 +437,18 @@ final class AppCatalogCache {
         }
     }
 
-    nonisolated private static func computeEntries() -> [pid_t: AppCacheEntry] {
+    nonisolated private static func computeEntries() -> (
+        entries: [pid_t: AppCacheEntry],
+        globalZOrder: [(pid: pid_t, wid: CGWindowID)],
+        emptyWithExpected: Set<pid_t>
+    ) {
         // Self is included so the Settings window shows up in the switcher; the
         // windowless switcher panel is filtered out by WindowEnumerator
         // (non-standard AX subrole) and the accessory rule then drops self when
         // no Settings window is open.
         let candidates = NSWorkspace.shared.runningApplications.filter(canHaveSwitchableWindows)
         let count = candidates.count
-        guard count > 0 else { return [:] }
+        guard count > 0 else { return ([:], [], []) }
 
         let cgSnapshot = WindowEnumerator.snapshotCGWindowMap()
 
@@ -447,17 +470,38 @@ final class AppCatalogCache {
         }
 
         var dict: [pid_t: AppCacheEntry] = [:]
+        var enumeratedWids = Set<CGWindowID>()
+        var emptyWithExpected = Set<pid_t>()
         dict.reserveCapacity(count)
         for index in 0..<count {
             let app = candidates[index]
             let windows = windowsBuffer[index]
+            if windows.isEmpty && !cgSnapshot.ids(for: app.pid).isEmpty {
+                emptyWithExpected.insert(app.pid)
+            }
+            for w in windows where w.cgWindowID != 0 {
+                enumeratedWids.insert(w.cgWindowID)
+            }
             if app.activationPolicy == .regular {
                 dict[app.pid] = AppCacheEntry(app: app, windows: windows, isRegular: true)
             } else if app.activationPolicy == .accessory, !windows.isEmpty {
                 dict[app.pid] = AppCacheEntry(app: app, windows: windows, isRegular: false)
             }
         }
-        return dict
+        let filteredZOrder = cgSnapshot.globalZOrder.filter { enumeratedWids.contains($0.wid) }
+        return (dict, filteredZOrder, emptyWithExpected)
+    }
+
+    nonisolated private static func liveWindowIDs(from windows: [WindowInfo]) -> Set<CGWindowID> {
+        var ids = Set<CGWindowID>()
+        ids.reserveCapacity(windows.count)
+        for w in windows {
+            if w.cgWindowID != 0 { ids.insert(w.cgWindowID) }
+            for tab in w.tabWindows where tab.cgWindowID != 0 {
+                ids.insert(tab.cgWindowID)
+            }
+        }
+        return ids
     }
 
     nonisolated private static func canHaveSwitchableWindows(_ app: NSRunningApplication) -> Bool {
@@ -561,9 +605,16 @@ final class AppCatalogCache {
                 guard let observer else {
                     // App may not be AX-ready yet — workspace
                     // `didLaunchApplication` fires before AX server registers.
-                    // Skip silently; next bumpApp through workspace events
-                    // still keeps cache fresh.
-                    self.axObserverFailures.insert(pid)
+                    // Retry once after a short settle so focus notifications
+                    // arrive without waiting for the first ⌘Tab.
+                    let isFirstFailure = self.axObserverFailures.insert(pid).inserted
+                    if isFirstFailure {
+                        let gen = self.lifecycleGeneration
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                            guard let self, self.isRunning, self.lifecycleGeneration == gen else { return }
+                            self.retryFailedAXObserver(forPid: pid)
+                        }
+                    }
                     return
                 }
                 guard self.axObservers[pid] == nil else { return }
@@ -615,6 +666,8 @@ final class AppCatalogCache {
                 axTitleChangedPids.withLock { [elemPid] in _ = $0.insert(elemPid) }
                 if !axCatalogPanelVisible.withLock({ $0 }) { return }
                 kind = .title
+            } else if CFEqual(notification, kAXWindowCreatedNotification as CFString) {
+                kind = .created
             } else {
                 kind = .set
             }
@@ -662,16 +715,29 @@ final class AppCatalogCache {
 
     /// Classification of an AX notification by its effect on the switcher.
     enum AXNoteKind {
-        case focus  // reorders windows only
-        case title  // changes a window's title only
-        case set    // adds/removes/min/hides a window — needs a re-scan
-        case resize // changes a window's size only, for adaptive preview widths
+        case focus   // reorders windows only
+        case title   // changes a window's title only
+        case created // new window created — re-scan + nudge MRU if frontmost
+        case set     // removes/min/hides a window — needs a re-scan
+        case resize  // changes a window's size only, for adaptive preview widths
     }
 
     /// Set by `SwitcherController` to handle focus-change notifications without a
     /// window re-scan (a focus change only reorders existing windows). Receives
     /// the pid whose focused window changed.
     var onFocusChanged: ((pid_t) -> Void)?
+
+    /// Set by `SwitcherController` when a window is created so frontmost new
+    /// windows enter MRU even if the app omits `kAXFocusedWindowChanged`.
+    var onWindowCreated: ((pid_t) -> Void)?
+
+    /// Set by `SwitcherController` to prune closed windows from `WindowMRUTracker`
+    /// against each pid's unfiltered live window set.
+    var onPidWindowsReconciled: ((pid_t, Set<CGWindowID>) -> Void)?
+
+    /// Set by `SwitcherController` to seed `WindowMRUTracker` with initial
+    /// front-to-back z-order once the first full scan completes.
+    var onInitialZOrderSeed: (([(pid: pid_t, wid: CGWindowID)]) -> Void)?
 
     /// Set by `SwitcherController`: a window title changed while the panel is
     /// visible. Only fires when visible (titles don't matter when hidden), so the
@@ -687,6 +753,9 @@ final class AppCatalogCache {
             onFocusChanged?(pid)
         case .title:
             if panelVisible { onVisibleTitleChanged?() }
+        case .created:
+            scheduleBumpApp(pid: pid)
+            onWindowCreated?(pid)
         case .set:
             scheduleBumpApp(pid: pid)
         case .resize:
@@ -754,6 +823,7 @@ final class AppCatalogCache {
                 entries.removeValue(forKey: pid)
                 pidCoverage.removeValue(forKey: pid)
                 pidWriteGeneration[pid] = gen
+                onPidWindowsReconciled?(pid, [])
                 continue
             }
             let policy = app.activationPolicy
@@ -761,6 +831,7 @@ final class AppCatalogCache {
                 entries.removeValue(forKey: pid)
                 pidCoverage.removeValue(forKey: pid)
                 pidWriteGeneration[pid] = gen
+                onPidWindowsReconciled?(pid, [])
                 continue
             }
             pidBumpInFlight.insert(pid)
@@ -825,6 +896,9 @@ final class AppCatalogCache {
                         } else {
                             self.entries.removeValue(forKey: pid)
                             self.pidCoverage.removeValue(forKey: pid)
+                        }
+                        if !scan.windows.isEmpty || scan.expected.isEmpty {
+                            self.onPidWindowsReconciled?(pid, Self.liveWindowIDs(from: scan.windows))
                         }
                     }
                     // Re-bump if another request landed while in flight —

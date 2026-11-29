@@ -95,8 +95,11 @@ struct CGWindowSnapshot {
     /// ordered in — the discriminator the tab-stack resolver uses on macOS
     /// builds where AppKit lists background tabs in `kAXWindowsAttribute`.
     let onscreen: [pid_t: Set<CGWindowID>]
+    /// Global front-to-back on-screen windows across all apps, used to seed
+    /// `WindowMRUTracker` on initial catalog scan.
+    let globalZOrder: [(pid: pid_t, wid: CGWindowID)]
 
-    static let empty = CGWindowSnapshot(ids: [:], zOrder: [:], nonNormalLayer: [:], onscreen: [:])
+    static let empty = CGWindowSnapshot(ids: [:], zOrder: [:], nonNormalLayer: [:], onscreen: [:], globalZOrder: [])
 
     func ids(for pid: pid_t) -> Set<CGWindowID> { ids[pid] ?? [] }
     func zOrder(for pid: pid_t) -> [CGWindowID] { zOrder[pid] ?? [] }
@@ -240,13 +243,16 @@ enum WindowEnumerator {
         // Off-screen windows (minimized, hidden, on another Space) stay unranked,
         // so `sortedByZOrder` keeps them behind the on-screen ones in AX order.
         var zOrder: [pid_t: [CGWindowID]] = [:]
+        var globalZOrder: [(pid: pid_t, wid: CGWindowID)] = []
         for entry in onscreenFrontToBack {
             guard let ownerPID = entry[kCGWindowOwnerPID as String] as? pid_t,
-                  let widNum = entry[kCGWindowNumber as String] as? Int,
-                  ids[ownerPID]?.contains(CGWindowID(widNum)) == true else { continue }
-            zOrder[ownerPID, default: []].append(CGWindowID(widNum))
+                  let widNum = entry[kCGWindowNumber as String] as? Int else { continue }
+            let wid = CGWindowID(widNum)
+            guard ids[ownerPID]?.contains(wid) == true else { continue }
+            zOrder[ownerPID, default: []].append(wid)
+            globalZOrder.append((ownerPID, wid))
         }
-        return CGWindowSnapshot(ids: ids, zOrder: zOrder, nonNormalLayer: nonNormalLayer, onscreen: onscreen)
+        return CGWindowSnapshot(ids: ids, zOrder: zOrder, nonNormalLayer: nonNormalLayer, onscreen: onscreen, globalZOrder: globalZOrder)
     }
 
     /// Back-compat entry point for the cold full-catalog paths (`AppCatalog`,

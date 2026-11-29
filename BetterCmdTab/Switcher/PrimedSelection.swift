@@ -98,4 +98,85 @@ enum PrimedSelection {
         let base = others.prefix { index in appsAhead.contains { $0 == rowPids[index] } }.count
         return others[((base + step) % others.count + others.count) % others.count]
     }
+
+    /// Resolve the active window ID for global quick-tap anchoring without
+    /// misattributing a previous window when the frontmost app is windowless
+    /// or just activated.
+    static func resolveActiveWindowID(
+        prefetchedWindowID: CGWindowID?,
+        globalOrderHead: CGWindowID?,
+        globalOrderHeadPid: pid_t?,
+        frontPid: pid_t?,
+        firstCandidateWid: CGWindowID?,
+        firstCandidatePid: pid_t?
+    ) -> CGWindowID? {
+        if let prefetchedWindowID, prefetchedWindowID != 0 {
+            return prefetchedWindowID
+        }
+        if let globalOrderHead, globalOrderHead != 0,
+           let frontPid, globalOrderHeadPid == frontPid {
+            return globalOrderHead
+        }
+        if let firstCandidateWid, firstCandidateWid != 0,
+           let frontPid, firstCandidatePid == frontPid {
+            return firstCandidateWid
+        }
+        return nil
+    }
+
+    /// Target index in `candidateWindowIDs` (ordered by global window recency,
+    /// newest first) for a Windows-style global quick-tap switch.
+    ///
+    /// When `activeWindowID` is in `candidateWindowIDs`, steps from its position
+    /// by `step` (+1 for quick ⌘Tab, -1 for ⌘⇧Tab). When `activeWindowID` is
+    /// absent (windowless frontmost app, closed or excluded active window),
+    /// candidate 0 is already the most recently used eligible window, so a
+    /// forward tap (+1) lands on 0 instead of skipping it. Unreachable/closed
+    /// candidates rejected by `isAvailable` are skipped in the step direction.
+    static func globalWindowTargetIndex(
+        candidateWindowIDs: [CGWindowID],
+        activeWindowID: CGWindowID?,
+        step: Int,
+        isAvailable: (Int) -> Bool = { _ in true }
+    ) -> Int? {
+        let count = candidateWindowIDs.count
+        guard count > 0 else { return nil }
+        let startIndex: Int
+        if let activeWindowID, activeWindowID != 0,
+           let anchor = candidateWindowIDs.firstIndex(of: activeWindowID) {
+            startIndex = ((anchor + step) % count + count) % count
+        } else {
+            let adjusted = step > 0 ? step - 1 : step
+            startIndex = ((adjusted % count) + count) % count
+        }
+        let direction = step >= 0 ? 1 : -1
+        for offset in 0..<count {
+            let candidateIndex = ((startIndex + offset * direction) % count + count) % count
+            if isAvailable(candidateIndex) {
+                return candidateIndex
+            }
+        }
+        return nil
+    }
+
+    /// Initial panel index when revealing an app-switching panel under `.mru`:
+    /// anchors on the global next window (`targetWindowID`) when window-level
+    /// targeting applies, returning `nil` so callers fall back to app selection
+    /// for scoped, collapsed-to-apps, non-MRU, or non-app-switching sessions.
+    static func globalWindowRevealIndex(
+        candidateWindowIDs: [CGWindowID],
+        targetWindowID: CGWindowID?,
+        isScoped: Bool,
+        applicationsCollapseActive: Bool,
+        sortOrder: SwitcherSortOrder,
+        isAppSwitchingSession: Bool
+    ) -> Int? {
+        guard !isScoped,
+              !applicationsCollapseActive,
+              sortOrder == .mru,
+              isAppSwitchingSession,
+              let targetWindowID,
+              targetWindowID != 0 else { return nil }
+        return candidateWindowIDs.firstIndex(of: targetWindowID)
+    }
 }
